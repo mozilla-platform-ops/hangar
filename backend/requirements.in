@@ -28,3 +28,4 @@ python-dotenv>=1.2.4
 pydantic-settings>=2.16.0
 python-json-logger>=4.2.0
 mohawk>=1.1
+alembic>=1.16
