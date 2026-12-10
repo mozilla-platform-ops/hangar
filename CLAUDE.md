@@ -147,9 +147,24 @@ network — so the gate stays fast and can't fail for environmental reasons.
 
 Background threads run on configurable intervals (env vars `SYNC_INTERVAL_*`); `scheduler.py` coordinates them and individual sync modules pull from external APIs and upsert into Postgres. Manual trigger: `POST /api/sync/run`. Cloud Run runs `min-instances=1` so the scheduler stays alive for continuous syncs.
 
+Cloud Run can scale to 3 instances, each with its own scheduler, so the DB-writing syncs are coordinated through Postgres advisory locks (`sync/leader.py`). One instance holds the **leader** lock and only it runs scheduled and startup syncs; if it dies, its session closes and the next tick on another instance takes over. A manual sync runs on whichever instance it lands on, but takes a **per-source** lock, so it skips a source already running elsewhere. The cache warmer (`_run_pool_sources_warm`) is deliberately not gated: each instance has its own in-process cache. Add a new sync to `SOURCES` in `scheduler.py`, not as a bare `add_job`, or it runs once per instance.
+
 ## Database
 
-Auto-migrated on startup via `init_db()` in `database.py` (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`; no Alembic). Tables: `workers`, `alerts`, `sync_log`, `failure_events`.
+Schema is managed by **Alembic** (`backend/migrations/`). On startup `init_db()` runs `app/migrate.py`, under an advisory lock so concurrently starting instances migrate one at a time:
+
+1. A pre-Alembic database (has `workers`, no `alembic_version`) gets the old add-missing-columns pass once and is **stamped** at baseline `0001`.
+2. `alembic upgrade head`.
+3. The live schema is compared with the models and every difference is logged as `Schema drift` (a warning; startup continues). Columns the old `ALTER` path added can lack `NOT NULL`, indexes, or the right type (`LargeBinary` became `TEXT`); fix drift with a migration.
+
+**Changing a model requires a migration**; `tests/test_migrations.py::test_migrations_match_models` fails CI otherwise. From `backend/`, against a local Postgres (`docker compose up -d db`):
+
+```bash
+alembic upgrade head                                  # bring the local DB to head first
+alembic revision --autogenerate -m "add worker_events table"
+```
+
+Read the generated file before committing: autogenerate misses renames (it emits drop + add, losing data) and data backfills. Keep migrations portable (no Postgres-only types) so the SQLite test suite can run them.
 
 ## Worker pools
 
