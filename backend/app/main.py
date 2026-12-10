@@ -74,7 +74,7 @@ async def lifespan(app: FastAPI):
     start_scheduler()
 
     # Kick off an immediate initial sync in a background thread
-    thread = threading.Thread(target=run_all_sync, daemon=True)
+    thread = threading.Thread(target=run_all_sync, kwargs={"require_leader": True}, daemon=True)
     thread.start()
 
     yield

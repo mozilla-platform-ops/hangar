@@ -2,17 +2,20 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
 from .. import cache
 from ..config import settings
-from ..database import SessionLocal
+from ..database import SessionLocal, engine
+from .leader import LeaderLock, exclusive
 
 log = logging.getLogger(__name__)
 
 _scheduler: BackgroundScheduler | None = None
+_leader = LeaderLock(engine)
 
 
 def _run_puppet() -> None:
@@ -80,33 +83,68 @@ def _run_pool_sources_warm() -> None:
         log.exception("Right-now warm failed")
 
 
-def run_all_sync() -> None:
-    """Run all sync jobs sequentially (used for manual trigger).
+def _run_source(name: str, fn: Callable[[], None], *, require_leader: bool) -> bool:
+    """Run one DB-writing sync unless another instance should (or already does).
 
-    The decommission prune runs last, after every source has refreshed, so it
-    judges presence against up-to-date sync timestamps.
+    Returns True if it ran. ``require_leader`` is set for scheduled and startup runs,
+    so only one instance syncs on a timer; a manual run skips that check but still
+    takes the per-source lock, so it never overlaps the same source elsewhere.
     """
-    log.info("Manual sync: starting all sources")
-    for fn in (_run_puppet, _run_windows_inventory, _run_simplemdm, _run_taskcluster, _run_load_sampler, _run_sheets, _run_github_prs, _run_prune):
+    if require_leader and not _leader.is_leader():
+        log.debug("Skipping %s: not the scheduler leader", name)
+        return False
+    with exclusive(engine, name) as got:
+        if not got:
+            log.info("Skipping %s: already running on another instance", name)
+            return False
+        fn()
+        return True
+
+
+# Order matters for run_all_sync: the decommission prune runs last, after every
+# source has refreshed, so it judges presence against up-to-date sync timestamps.
+SOURCES: tuple[tuple[str, Callable[[], None], str], ...] = (
+    ("puppet", _run_puppet, "sync_interval_puppet"),
+    ("windows_inventory", _run_windows_inventory, "sync_interval_windows_inventory"),
+    ("simplemdm", _run_simplemdm, "sync_interval_simplemdm"),
+    ("taskcluster", _run_taskcluster, "sync_interval_tc"),
+    ("load_sampler", _run_load_sampler, "sync_interval_load"),
+    ("sheets", _run_sheets, "sync_interval_sheets"),
+    ("github_prs", _run_github_prs, "sync_interval_github_prs"),
+    ("prune", _run_prune, "sync_interval_prune"),
+)
+
+
+def run_all_sync(*, require_leader: bool = False) -> None:
+    """Run all sync jobs sequentially.
+
+    Startup passes ``require_leader=True`` so a scale-out instance doesn't kick
+    off a full duplicate sync; the manual ``POST /api/sync/run`` leaves it False.
+    """
+    log.info("Full sync: starting all sources")
+    for name, fn, _ in SOURCES:
         try:
-            fn()
+            _run_source(name, fn, require_leader=require_leader)
         except Exception:
-            log.exception("Sync job %s failed", fn.__name__)
-    log.info("Manual sync: complete")
+            log.exception("Sync job %s failed", name)
+    log.info("Full sync: complete")
 
 
 def start_scheduler() -> None:
     global _scheduler
     _scheduler = BackgroundScheduler(daemon=True)
 
-    _scheduler.add_job(_run_puppet, IntervalTrigger(seconds=settings.sync_interval_puppet), id="puppet", replace_existing=True)
-    _scheduler.add_job(_run_windows_inventory, IntervalTrigger(seconds=settings.sync_interval_windows_inventory), id="windows_inventory", replace_existing=True)
-    _scheduler.add_job(_run_simplemdm, IntervalTrigger(seconds=settings.sync_interval_simplemdm), id="simplemdm", replace_existing=True)
-    _scheduler.add_job(_run_taskcluster, IntervalTrigger(seconds=settings.sync_interval_tc), id="taskcluster", replace_existing=True)
-    _scheduler.add_job(_run_sheets, IntervalTrigger(seconds=settings.sync_interval_sheets), id="sheets", replace_existing=True)
-    _scheduler.add_job(_run_github_prs, IntervalTrigger(seconds=settings.sync_interval_github_prs), id="github_prs", replace_existing=True)
-    _scheduler.add_job(_run_prune, IntervalTrigger(seconds=settings.sync_interval_prune), id="prune", replace_existing=True)
-    _scheduler.add_job(_run_load_sampler, IntervalTrigger(seconds=settings.sync_interval_load), id="load_sampler", replace_existing=True)
+    for name, fn, interval_attr in SOURCES:
+        _scheduler.add_job(
+            _run_source,
+            IntervalTrigger(seconds=getattr(settings, interval_attr)),
+            args=(name, fn),
+            kwargs={"require_leader": True},
+            id=name,
+            replace_existing=True,
+        )
+    # Not leader-gated: it fills this instance's in-process cache, so every
+    # instance has to run it for itself.
     _scheduler.add_job(_run_pool_sources_warm, IntervalTrigger(seconds=settings.sync_interval_pool_sources_warm), id="pool_sources_warm", replace_existing=True)
 
     _scheduler.start()
@@ -118,3 +156,4 @@ def stop_scheduler() -> None:
     if _scheduler:
         _scheduler.shutdown(wait=False)
         _scheduler = None
+    _leader.release()
