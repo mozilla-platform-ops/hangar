@@ -17,3 +17,4 @@
 # reviewed by the relops team.
 /backend/app/reprovision_access.py   @mozilla-platform-ops/relops
 /backend/app/api/reprovision.py      @mozilla-platform-ops/relops
+/backend/app/runner_cert.py          @mozilla-platform-ops/relops

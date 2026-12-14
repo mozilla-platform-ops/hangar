@@ -135,8 +135,10 @@ auth surface), migrate to **Pub/Sub** when we want durability + fan-out.
 - **Human-attributed, allowlisted** — only the four allowlisted users can enqueue; every job
   carries the IAP-verified email; the runner records execution + streams events → full ledger.
 - **Runner authN** — the runner authenticates with an **mTLS step-ca client cert** (forge Trust
-  Config); Hangar authorizes only allowlisted SPIFFE hostnames (`reprovision_runner_hosts`) to
-  pull jobs and post events. Per-cert identity — revocable + auditable, better than a shared token.
+  Config); Hangar accepts only certs issued by an allowlisted step-ca JWK provisioner
+  (`reprovision_runner_provisioners`, checked via step-ca's provisioner extension) whose SPIFFE
+  host is allowlisted (`reprovision_runner_hosts`). The CN is not used, and SCEP-issued
+  certs are refused. Per-cert identity — revocable + auditable, better than a shared token.
 - **Least privilege + short-lived TC** — pair with **Avenue A** (short-lived OIDC Taskcluster
   creds) so the runner's TC access is scoped + expiring rather than a static token.
 - **Safety preserved** — execution is the CLI, so BST-escrow guard + busy-worker guard +
