@@ -3,7 +3,10 @@ from __future__ import annotations
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from .reprovision_access import REPROVISION_AUTHORIZED_USERS_DEFAULT
+from .reprovision_access import (
+    REPROVISION_AUTHORIZED_USERS_DEFAULT,
+    REPROVISION_RUNNER_PROVISIONERS_DEFAULT,
+)
 
 
 class Settings(BaseSettings):
@@ -73,12 +76,14 @@ class Settings(BaseSettings):
     reprovision_authorized_users: str = REPROVISION_AUTHORIZED_USERS_DEFAULT
 
     # The on-network reprovision runner authenticates one of two ways:
-    #  1. mTLS (preferred): the forge-style LB validates its step-ca client cert against the
-    #     Trust Config and forwards X-Client-Cert-* headers. We authorize on the cert's SPIFFE
-    #     hostname being in this allowlist (comma-separated short hostnames, e.g. "macmini-m4-81").
+    #  1. mTLS (preferred): the runner LB validates its step-ca client cert against the
+    #     Trust Config and forwards the leaf. We require the leaf to come from one of
+    #     reprovision_runner_provisioners (step-ca JWK provisioners) and its SPIFFE host to be
+    #     in reprovision_runner_hosts (comma-separated short hostnames, e.g. "macmini-m4-81").
     #  2. Shared token (local/dev or a non-mTLS ingress): X-Reprovision-Runner-Token.
     # Runner endpoints are disabled (503) until at least one of these is configured.
     reprovision_runner_hosts: str = ""
+    reprovision_runner_provisioners: str = REPROVISION_RUNNER_PROVISIONERS_DEFAULT
     reprovision_runner_token: str = ""
 
     # Google IAP audience for verifying the signed identity assertion, of the form
@@ -113,6 +118,11 @@ class Settings(BaseSettings):
     @property
     def reprovision_runner_host_list(self) -> list[str]:
         return [h.strip().lower() for h in self.reprovision_runner_hosts.split(",") if h.strip()]
+
+    @property
+    def reprovision_runner_provisioner_list(self) -> list[str]:
+        # Case-sensitive: step-ca provisioner names are matched exactly.
+        return [p.strip() for p in self.reprovision_runner_provisioners.split(",") if p.strip()]
 
 
 settings = Settings()

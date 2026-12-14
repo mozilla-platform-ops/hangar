@@ -9,8 +9,8 @@ initiated a reprovision of what. Access is limited to the emails in
 """
 from __future__ import annotations
 
-import base64
 import json
+import logging
 import secrets as _secrets
 from datetime import datetime, timedelta
 from typing import Any
@@ -20,11 +20,14 @@ from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
+from .. import runner_cert
 from ..auth import current_user
 from ..config import settings
 from ..database import get_db
 from ..hosts import worker_fqdn
 from ..models import ReprovisionEvent, ReprovisionJob, TartSlotHealth, Worker
+
+log = logging.getLogger(__name__)
 
 # Job states that mean a reprovision is still open for a host (blocks a second enqueue).
 _OPEN_JOB_STATES = {"queued", "claimed", "running"}
@@ -86,65 +89,40 @@ def require_access(request: Request) -> str:
     return user
 
 
-def _spiffe_host(spiffe: str) -> str:
-    """Short hostname from a forge SPIFFE id: spiffe://<td>/host/<host>/role/<role>."""
-    marker = "/host/"
-    i = spiffe.find(marker)
-    if i == -1:
-        return ""
-    rest = unquote(spiffe[i + len(marker):])
-    return rest.split("/", 1)[0].split(".")[0].lower()
-
-
-def _cn_from_subject_dn(b64_der: str) -> str:
-    """Short hostname from the cert's Subject CN, forwarded as X-Client-Cert-Subject-DN
-    (base64 DER). We use the CN because GCP's LB unreliably drops the SPIFFE/URI-SAN fields
-    (see the vault-broker's auth notes), whereas the Subject DN is forwarded reliably and the
-    step-ca mint sets CN = the hostname. Minimal DER scan for the commonName (OID 2.5.4.3)."""
-    try:
-        der = base64.b64decode(b64_der)
-    except Exception:  # noqa: BLE001
-        return ""
-    cn_oid = b"\x06\x03\x55\x04\x03"  # OID 2.5.4.3 = commonName
-    i = der.find(cn_oid)
-    if i == -1:
-        return ""
-    j = i + len(cn_oid)
-    if j + 2 > len(der):
-        return ""
-    # <string-tag><length><value> — CN values are short (single-byte length).
-    length = der[j + 1]
-    value = der[j + 2 : j + 2 + length]
-    return value.decode("utf-8", "replace").split(".")[0].strip().lower()
-
-
 def require_runner(
     x_reprovision_runner_token: str = Header(default=""),
     x_client_cert_chain_verified: str = Header(default="", alias="X-Client-Cert-Chain-Verified"),
-    x_client_cert_spiffe: str = Header(default="", alias="X-Client-Cert-Spiffe"),
-    x_client_cert_subject_dn: str = Header(default="", alias="X-Client-Cert-Subject-DN"),
+    x_client_cert_leaf: str = Header(default="", alias="X-Client-Cert-Leaf"),
 ) -> str:
-    """Authenticate the on-network runner. Preferred: an mTLS client cert the forge-style LB
-    already validated against step-ca's Trust Config (chain-verified) whose host is allowlisted.
-    Identity comes from the SPIFFE SAN when present, else the Subject CN (GCP drops the SAN
-    fields unreliably; the DN is forwarded reliably). Fallback: the shared runner token.
+    """Authenticate the on-network runner.
+
+    Preferred: an mTLS client cert the runner LB validated against step-ca's Trust Config
+    (chain-verified). The leaf must have been issued by an allowlisted step-ca JWK
+    provisioner, and the single host in its SPIFFE ID must be in the host allowlist. The
+    Subject CN and SAN-derived LB headers are NOT trusted: for SCEP-issued certs both are
+    chosen by the client (see app/runner_cert.py). Fallback: the shared runner token.
     Disabled (503) until a host allowlist or token is set.
 
-    Safe because Hangar's Cloud Run ingress is internal-LB-only — the backend is unreachable
-    except through the LB, so the X-Client-Cert-* headers can't be spoofed by a direct caller.
+    A verified cert that fails any check is refused (403); it never falls through to the
+    token. Header trust relies on Hangar's ingress being internal-LB-only and on both LB
+    backends overwriting every X-Client-Cert-* name (terraform/lb.tf).
     """
     host_allowlist = settings.reprovision_runner_host_list
     token = settings.reprovision_runner_token
     if not host_allowlist and not token:
         raise HTTPException(status_code=503, detail="reprovision runner is not enabled")
 
-    # 1) mTLS client cert (chain validated + forwarded by the LB).
+    # 1) mTLS client cert (chain validated + leaf forwarded by the LB).
     if x_client_cert_chain_verified.lower() == "true":
-        host = _spiffe_host(x_client_cert_spiffe) or _cn_from_subject_dn(x_client_cert_subject_dn)
-        if host and host in host_allowlist:
-            return f"cert:{host}"
-        if host:
-            raise HTTPException(status_code=403, detail=f"client cert host '{host}' is not an authorized runner")
+        try:
+            cert = runner_cert.identify(x_client_cert_leaf, settings.reprovision_runner_provisioner_list)
+        except runner_cert.RunnerCertError as e:
+            log.warning("runner cert rejected: %s", e)
+            raise HTTPException(status_code=403, detail=str(e)) from e
+        if cert.host not in host_allowlist:
+            log.warning("runner cert host %r not allowlisted (provisioner %r)", cert.host, cert.provisioner_name)
+            raise HTTPException(status_code=403, detail=f"client cert host '{cert.host}' is not an authorized runner")
+        return f"cert:{cert.host}"
 
     # 2) Shared token.
     if token and _secrets.compare_digest(x_reprovision_runner_token, token):

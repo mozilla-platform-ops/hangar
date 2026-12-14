@@ -214,6 +214,7 @@ resource "google_compute_backend_service" "hangar" {
     "X-Client-Cert-URI-SANs: {client_cert_uri_sans}",
     "X-Client-Cert-Subject-DN: {client_cert_subject_dn}",
     "X-Client-Cert-Serial-Number: {client_cert_serial_number}",
+    "X-Client-Cert-Leaf: {client_cert_leaf}",
   ]
 
   log_config {
@@ -272,13 +273,14 @@ resource "google_compute_backend_service" "hangar_runner" {
     "X-Client-Cert-Present: {client_cert_present}",
     "X-Client-Cert-Chain-Verified: {client_cert_chain_verified}",
     "X-Client-Cert-Error: {client_cert_error}",
-    # GCP unreliably drops the parsed SPIFFE / URI-SAN fields; the app authorizes on the
-    # Subject-DN CN (reliably forwarded; step-ca mints CN = hostname). SPIFFE/URI-SANs kept
-    # for when they populate.
+    # The app authorizes on X-Client-Cert-Leaf only: it checks step-ca's provisioner
+    # extension and the leaf's own SPIFFE SAN (backend/app/runner_cert.py). The CN and the
+    # LB-parsed SPIFFE/URI-SAN fields are forwarded for logging/debugging only.
     "X-Client-Cert-SPIFFE: {client_cert_spiffe_id}",
     "X-Client-Cert-URI-SANs: {client_cert_uri_sans}",
     "X-Client-Cert-Subject-DN: {client_cert_subject_dn}",
     "X-Client-Cert-Serial-Number: {client_cert_serial_number}",
+    "X-Client-Cert-Leaf: {client_cert_leaf}",
   ]
 
   log_config {
